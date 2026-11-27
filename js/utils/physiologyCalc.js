@@ -261,3 +261,180 @@ export function extractDecouplingTrend(logs = [], limit = 16) {
 
   return candidates.slice(-limit);
 }
+
+/**
+ * 計算單筆活動的 Banister 心率 TRIMP 負荷 (供「統一心率 TRIMP」模式使用)
+ * @param {object} log
+ * @param {number} maxHr
+ * @param {number} [restHr=54]
+ * @returns {number}
+ */
+function calcBanisterTRIMP(log, maxHr = 196, restHr = 54) {
+  const durMin = (log?.durationMovingSec || log?.durationTotalSec || 0) / 60;
+  if (durMin <= 0) return 0;
+
+  const hr = log?.hrAvg || 0;
+  if (hr <= restHr || maxHr <= restHr) {
+    return getActivityLoad(log);
+  }
+
+  const hrRatio = Math.min(1.0, Math.max(0.1, (hr - restHr) / (maxHr - restHr)));
+  const trimp = durMin * hrRatio * 0.64 * Math.exp(1.92 * hrRatio);
+  return Math.round(trimp * 10) / 10;
+}
+
+/**
+ * 3. Fitness & Freshness (PMC 體適能管理圖表: CTL / ATL / TSB)
+ * 仿 Strava Fitness & Freshness，支援 42天體適能 (Fitness)、7天疲累 (Fatigue) 與體態 (Form)
+ * @param {Array<object>} logs
+ * @param {object} [options]
+ */
+export function calculateFitnessFreshness(logs = [], options = {}) {
+  const mode = options.mode || 'points'; // 'points' | 'trimp'
+  const range = options.range || '6m';    // '3m' | '6m' | '1y' | '2y' | 'all'
+  const maxHr = options.maxHr || 196;
+  const forecastDays = options.forecastDays ?? 10;
+  const refDate = options.referenceDate ? new Date(options.referenceDate) : new Date();
+  refDate.setHours(0, 0, 0, 0);
+
+  const validLogs = (logs || []).filter(l => {
+    const d = formatDate(l.activityDate);
+    return d && /^\d{4}-\d{2}-\d{2}$/.test(d);
+  });
+
+  if (validLogs.length === 0) {
+    return {
+      mode,
+      range,
+      startDateStr: '-',
+      todayStr: formatDate(refDate),
+      current: { ctl: 0, atl: 0, tsb: 0, status: getFormStatus(0) },
+      series: []
+    };
+  }
+
+  // 聚合每日訓練負荷與活動清單
+  const dailyMap = new Map(); // 'YYYY-MM-DD' -> { load, activities }
+  let earliestDateStr = null;
+
+  validLogs.forEach(l => {
+    const dateStr = formatDate(l.activityDate);
+    if (!earliestDateStr || dateStr < earliestDateStr) {
+      earliestDateStr = dateStr;
+    }
+
+    const load = mode === 'trimp'
+      ? calcBanisterTRIMP(l, maxHr)
+      : getActivityLoad(l);
+
+    const entry = dailyMap.get(dateStr) || { load: 0, activities: [] };
+    entry.load += load;
+    entry.activities.push({
+      activityId: l.activityId,
+      activityName: l.activityName,
+      distanceKm: l.distanceKm || 0,
+      load: Math.round(load * 10) / 10
+    });
+    dailyMap.set(dateStr, entry);
+  });
+
+  // 從最早一筆紀錄日開始每日滾動計算 CTL / ATL / TSB
+  const startCursor = new Date(`${earliestDateStr}T00:00:00`);
+  const endCursor = new Date(refDate);
+  if (endCursor < startCursor) {
+    endCursor.setTime(startCursor.getTime());
+  }
+
+  const allSeries = [];
+  let ctl = 0;
+  let atl = 0;
+  const cursor = new Date(startCursor);
+
+  while (cursor <= endCursor) {
+    const dateStr = formatDate(cursor);
+    const dayInfo = dailyMap.get(dateStr);
+    const load = dayInfo ? Math.round(dayInfo.load * 10) / 10 : 0;
+
+    ctl = ctl + (load - ctl) / 42;
+    atl = atl + (load - atl) / 7;
+    const tsb = ctl - atl;
+
+    allSeries.push({
+      date: dateStr,
+      load,
+      ctl: Math.round(ctl * 10) / 10,
+      atl: Math.round(atl * 10) / 10,
+      tsb: Math.round(tsb * 10) / 10,
+      activities: dayInfo ? dayInfo.activities : [],
+      isForecast: false
+    });
+
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  const latestActual = allSeries[allSeries.length - 1] || { ctl: 0, atl: 0, tsb: 0 };
+
+  // 未來 N 天若休息不跑的衰減預測 (虛線)
+  let fCtl = ctl;
+  let fAtl = atl;
+  for (let i = 1; i <= forecastDays; i++) {
+    const fDate = new Date(endCursor);
+    fDate.setDate(fDate.getDate() + i);
+    fCtl = fCtl + (0 - fCtl) / 42;
+    fAtl = fAtl + (0 - fAtl) / 7;
+    const fTsb = fCtl - fAtl;
+
+    allSeries.push({
+      date: formatDate(fDate),
+      load: 0,
+      ctl: Math.round(fCtl * 10) / 10,
+      atl: Math.round(fAtl * 10) / 10,
+      tsb: Math.round(fTsb * 10) / 10,
+      activities: [],
+      isForecast: true
+    });
+  }
+
+  // 依選定時間範圍裁切顯示視窗
+  let cutoffDateStr = earliestDateStr;
+  if (range !== 'all') {
+    const cutoff = new Date(endCursor);
+    if (range === '3m') cutoff.setMonth(cutoff.getMonth() - 3);
+    else if (range === '6m') cutoff.setMonth(cutoff.getMonth() - 6);
+    else if (range === '1y') cutoff.setFullYear(cutoff.getFullYear() - 1);
+    else if (range === '2y') cutoff.setFullYear(cutoff.getFullYear() - 2);
+    cutoffDateStr = formatDate(cutoff);
+  }
+
+  const visibleSeries = allSeries.filter(pt => pt.date >= cutoffDateStr);
+
+  return {
+    mode,
+    range,
+    startDateStr: earliestDateStr,
+    todayStr: formatDate(endCursor),
+    current: {
+      ctl: latestActual.ctl,
+      atl: latestActual.atl,
+      tsb: latestActual.tsb,
+      status: getFormStatus(latestActual.tsb)
+    },
+    series: visibleSeries
+  };
+}
+
+function getFormStatus(tsb) {
+  if (tsb >= 15) {
+    return { label: '完全恢復 / 巔峰比賽態', color: '#10b981', advice: '體態非常輕盈，適合參加比賽或測驗！若非賽前週，可準備恢復正常訓練量。' };
+  }
+  if (tsb >= 3) {
+    return { label: '精神飽滿 (Fresh)', color: '#14b8a6', advice: '體能與疲勞平衡良好，雙腳狀態佳，適合安排高強度質量課或測驗。' };
+  }
+  if (tsb >= -10) {
+    return { label: '正常訓練區間 (Optimal)', color: '#38bdf8', advice: '處於穩定的有氧與質量訓練累積期，體能正持續緩步上升。' };
+  }
+  if (tsb >= -22) {
+    return { label: '疲勞累積中 (Tired)', color: '#f59e0b', advice: '近期訓練負荷較高，建議搭配輕鬆跑與充足睡眠幫助恢復。' };
+  }
+  return { label: '過度疲勞警戒 (Overreaching)', color: '#ef4444', advice: '疲勞度顯著偏高，受傷風險增加，建議安排 1–2 天完全休息或極輕鬆恢復跑！' };
+}

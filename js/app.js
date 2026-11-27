@@ -17,8 +17,9 @@ import { calcWeatherAdjustment } from './utils/weatherCalc.js';
 import {
   calculateACWR,
   calculateAerobicDecoupling,
-  extractDecouplingTrend
-} from './utils/physiologyCalc.js?v=2.2.3';
+  extractDecouplingTrend,
+  calculateFitnessFreshness
+} from './utils/physiologyCalc.js?v=2.2.5';
 import {
   extractDistancePodiums,
   extractAllTimeBests,
@@ -65,6 +66,10 @@ class AppController {
     this.dashHrChartInstance = null;
     this.decouplingChartInstance = null;
     this.careerHeatmapYear = null;
+    this.fitnessRange = '6m';
+    this.fitnessMode = 'points';
+    this.fitnessShow = { ctl: true, atl: true, tsb: true };
+    this.fitnessChartInstance = null;
     this.fullHrBarChartInstance = null;
     this.fullHrDoughnutChartInstance = null;
     this.prevMonthHrChartInstance = null;
@@ -1041,7 +1046,8 @@ class AppController {
       'vdot-analysis': 'VDOT 跑力趨勢分析',
       'hr-zones': '心率區間對照與分析',
       'schedule': '課表執行與進度追蹤',
-      'career': '生涯榮譽與時光機'
+      'career': '生涯榮譽與時光機',
+      'fitness': '體適能與狀態 (Fitness & Freshness)'
     };
     if (this.dom.pageTitle) {
       this.dom.pageTitle.textContent = titles[viewName] || '儀表板';
@@ -1069,6 +1075,9 @@ class AppController {
         break;
       case 'career':
         this.renderCareerView();
+        break;
+      case 'fitness':
+        this.renderFitnessView();
         break;
       default:
         this.renderDashboard();
@@ -2588,6 +2597,273 @@ class AppController {
         const id = e.currentTarget.getAttribute('data-id');
         if (id) this.openLapSplitsModal(id);
       });
+    });
+  }
+
+  /**
+   * 渲染 Fitness & Freshness (體適能與狀態 PMC) 頁面
+   */
+  renderFitnessView() {
+    const logs = this.data.logs || [];
+    const pmc = calculateFitnessFreshness(logs, {
+      mode: this.fitnessMode,
+      range: this.fitnessRange,
+      maxHr: this.runnerProfile.maxHr || 196,
+      forecastDays: 10
+    });
+
+    const rangeLabels = [
+      { key: '3m', label: '過去 3 個月' },
+      { key: '6m', label: '過去 6 個月' },
+      { key: '1y', label: '過去 1 年' },
+      { key: '2y', label: '過去 2 年' },
+      { key: 'all', label: '有史以來' }
+    ];
+
+    this.dom.pageContent.innerHTML = `
+      <!-- 1. 今日 3 大核心體能指標 (仿 Strava Fitness & Freshness) -->
+      <section class="grid-stats" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
+        <div class="stat-card orange">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="stat-label">🟠 體適能 (Fitness / CTL)</span>
+            <button type="button" class="pill-btn fitness-toggle-btn ${this.fitnessShow.ctl ? 'active' : ''}" data-line="ctl" style="padding:0.15rem 0.55rem; font-size:0.72rem;">
+              ${this.fitnessShow.ctl ? '開啟' : '關閉'}
+            </button>
+          </div>
+          <div class="stat-value" style="color: #f97316;">${pmc.current.ctl.toFixed(1)}</div>
+          <div class="stat-sub">42 天指數加權平均負荷（長期體能底子）</div>
+        </div>
+
+        <div class="stat-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="stat-label">⚪ 疲累 (Fatigue / ATL)</span>
+            <button type="button" class="pill-btn fitness-toggle-btn ${this.fitnessShow.atl ? 'active' : ''}" data-line="atl" style="padding:0.15rem 0.55rem; font-size:0.72rem;">
+              ${this.fitnessShow.atl ? '開啟' : '關閉'}
+            </button>
+          </div>
+          <div class="stat-value" style="color: #cbd5e1;">${pmc.current.atl.toFixed(1)}</div>
+          <div class="stat-sub">7 天指數加權平均負荷（近期身體疲勞）</div>
+        </div>
+
+        <div class="stat-card lime">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="stat-label">🔵 體態 (Form / TSB)</span>
+            <button type="button" class="pill-btn fitness-toggle-btn ${this.fitnessShow.tsb ? 'active' : ''}" data-line="tsb" style="padding:0.15rem 0.55rem; font-size:0.72rem;">
+              ${this.fitnessShow.tsb ? '開啟' : '關閉'}
+            </button>
+          </div>
+          <div class="stat-value" style="color: #14b8a6;">${pmc.current.tsb > 0 ? '+' : ''}${pmc.current.tsb.toFixed(1)}</div>
+          <div class="stat-sub">
+            <span class="badge" style="background:${pmc.current.status.color}22; color:${pmc.current.status.color}; border:1px solid ${pmc.current.status.color}55; font-size:0.7rem;">
+              ${pmc.current.status.label}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 主圖表卡片 -->
+      <section class="card" style="margin-bottom: 1.5rem;">
+        <div class="card-header" style="flex-wrap:wrap; gap:0.75rem;">
+          <div>
+            <h2 class="card-title">📈 Fitness & Freshness 體適能與疲勞曲線</h2>
+            <small class="text-muted">計算起點：${pmc.startDateStr}（右側虛線為未來 10 天休息恢復預測）</small>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:0.6rem; align-items:center;">
+            <div class="pill-group" id="fitnessModePills" title="切換負荷計算基準">
+              <button type="button" class="pill-btn ${this.fitnessMode === 'points' ? 'active' : ''}" data-mode="points">試算表訓練點數</button>
+              <button type="button" class="pill-btn ${this.fitnessMode === 'trimp' ? 'active' : ''}" data-mode="trimp">統一心率 TRIMP</button>
+            </div>
+
+            <div class="pill-group" id="fitnessRangePills">
+              ${rangeLabels.map(r => `
+                <button type="button" class="pill-btn ${this.fitnessRange === r.key ? 'active' : ''}" data-range="${r.key}">${r.label}</button>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-container-box" style="height: 360px;">
+          <canvas id="fitnessPmcCanvas"></canvas>
+        </div>
+
+        <div style="margin-top:0.85rem; padding:0.75rem 1rem; background:rgba(15,23,42,0.55); border:1px solid var(--border-color); border-left:4px solid ${pmc.current.status.color}; border-radius:8px; font-size:0.83rem; color:var(--text-secondary); line-height:1.55;">
+          <div><strong>💡 今日狀態判讀：</strong>${pmc.current.status.advice}</div>
+          <div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.25rem;">
+            📐 公式：<code>體適能(CTL) = 42天指數平均</code> &bull; <code>疲累(ATL) = 7天指數平均</code> &bull; <code>體態(Form) = 體適能 − 疲累</code>（+3～+20 為最佳比賽備戰態）
+          </div>
+        </div>
+      </section>
+    `;
+
+    // 綁定線條顯示切換
+    document.querySelectorAll('.fitness-toggle-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const line = e.currentTarget.getAttribute('data-line');
+        if (line && line in this.fitnessShow) {
+          this.fitnessShow[line] = !this.fitnessShow[line];
+          this.renderFitnessView();
+        }
+      });
+    });
+
+    // 綁定計算模式切換
+    document.querySelectorAll('#fitnessModePills .pill-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const mode = e.currentTarget.getAttribute('data-mode');
+        if (mode && mode !== this.fitnessMode) {
+          this.fitnessMode = mode;
+          this.renderFitnessView();
+        }
+      });
+    });
+
+    // 綁定時間範圍切換
+    document.querySelectorAll('#fitnessRangePills .pill-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const range = e.currentTarget.getAttribute('data-range');
+        if (range && range !== this.fitnessRange) {
+          this.fitnessRange = range;
+          this.renderFitnessView();
+        }
+      });
+    });
+
+    this.renderFitnessChart(pmc);
+  }
+
+  /**
+   * 繪製 Fitness & Freshness PMC 複合圖表
+   */
+  renderFitnessChart(pmc) {
+    const canvas = document.getElementById('fitnessPmcCanvas');
+    if (!canvas || !window.Chart || !pmc || !pmc.series || pmc.series.length === 0) return;
+
+    if (this.fitnessChartInstance) {
+      this.fitnessChartInstance.destroy();
+      this.fitnessChartInstance = null;
+    }
+
+    const series = pmc.series;
+    const labels = series.map(pt => pt.date.slice(5)); // MM-DD
+    const maxLoad = Math.max(20, ...series.map(pt => pt.load || 0));
+
+    const datasets = [];
+
+    if (this.fitnessShow.ctl) {
+      datasets.push({
+        type: 'line',
+        label: '體適能 (Fitness)',
+        data: series.map(pt => pt.ctl),
+        borderColor: '#f97316',
+        backgroundColor: 'rgba(249, 115, 22, 0.10)',
+        borderWidth: 2.5,
+        fill: true,
+        tension: 0.25,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        yAxisID: 'y',
+        segment: {
+          borderDash: ctx => (series[ctx.p1DataIndex]?.isForecast ? [5, 4] : undefined)
+        }
+      });
+    }
+
+    if (this.fitnessShow.atl) {
+      datasets.push({
+        type: 'line',
+        label: '疲累 (Fatigue)',
+        data: series.map(pt => pt.atl),
+        borderColor: '#94a3b8',
+        backgroundColor: 'transparent',
+        borderWidth: 1.8,
+        fill: false,
+        tension: 0.25,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        yAxisID: 'y',
+        segment: {
+          borderDash: ctx => (series[ctx.p1DataIndex]?.isForecast ? [5, 4] : undefined)
+        }
+      });
+    }
+
+    if (this.fitnessShow.tsb) {
+      datasets.push({
+        type: 'line',
+        label: '體態 (Form)',
+        data: series.map(pt => pt.tsb),
+        borderColor: '#14b8a6',
+        backgroundColor: 'transparent',
+        borderWidth: 2,
+        fill: false,
+        tension: 0.25,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        yAxisID: 'y',
+        segment: {
+          borderDash: ctx => (series[ctx.p1DataIndex]?.isForecast ? [5, 4] : undefined)
+        }
+      });
+    }
+
+    // 底部每日訓練衝量柱狀圖
+    datasets.push({
+      type: 'bar',
+      label: '訓練衝量 (Load)',
+      data: series.map(pt => (pt.load > 0 ? pt.load : null)),
+      backgroundColor: 'rgba(148, 163, 184, 0.28)',
+      borderRadius: 2,
+      barPercentage: 0.8,
+      yAxisID: 'yLoad'
+    });
+
+    const ctx = canvas.getContext('2d');
+    this.fitnessChartInstance = new Chart(ctx, {
+      data: { labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: {
+            labels: { color: '#cbd5e1', usePointStyle: true }
+          },
+          tooltip: {
+            callbacks: {
+              title: (items) => {
+                const idx = items[0]?.dataIndex;
+                const pt = series[idx];
+                if (!pt) return '';
+                return pt.isForecast ? `${pt.date} (未來預測)` : pt.date;
+              },
+              afterBody: (items) => {
+                const idx = items[0]?.dataIndex;
+                const pt = series[idx];
+                if (!pt || !pt.activities || pt.activities.length === 0) return [];
+                return pt.activities.map(a => `🏃 ${a.activityName} (${a.distanceKm.toFixed(1)}k · 衝量 ${a.load})`);
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            ticks: { color: '#94a3b8', maxTicksLimit: 10 },
+            grid: { color: 'rgba(148, 163, 184, 0.08)' }
+          },
+          y: {
+            position: 'left',
+            ticks: { color: '#94a3b8' },
+            grid: { color: 'rgba(148, 163, 184, 0.1)' }
+          },
+          yLoad: {
+            position: 'right',
+            display: false,
+            beginAtZero: true,
+            suggestedMax: maxLoad * 3.5 // 讓柱狀圖維持在底部 1/3 高度，不遮擋折線
+          }
+        }
+      }
     });
   }
 

@@ -8,7 +8,7 @@ import { APP_CONFIG } from '../config.js?v=2.2.3';
 import { parseCSV } from '../utils/csvParser.js?v=2.2.3';
 import { storageService } from './storageService.js?v=2.2.3';
 import { MOCK_DATA } from '../mock/mockData.js?v=2.2.3';
-import { parseActivities, classifyWorkoutType, getActivityTimestamp } from '../utils/activityParser.js';
+import { parseActivities, classifyWorkoutType, getActivityTimestamp } from '../utils/activityParser.js?v=2.2.7';
 
 export const DataSourceStatus = {
   LOADING: 'LOADING',

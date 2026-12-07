@@ -10,13 +10,15 @@ import { APP_CONFIG } from '../config.js';
 import { parseDuration, parsePace, formatPace, getActivityYear } from './formatters.js';
 
 /**
- * 分段正規表達式：支援距離制 (1k, 1.25k, 2.8k) 與時間制 (3min, 5min, 15min) 及純數字
+ * 分段正規表達式：支援距離制 (1k, 1.25k, 2.8k, 204m)、時間制 (3min, 5min, 15min)、
+ * 純數字，以及 11/28 起 Strava 新格式 (L1-1.00k(6:47, 118/128bpm) / L14-204m(6:08, 144/147bpm))
  * 格式範例：
  * - 1k(7:32, 110bpm)
  * - 15min(6:43, 128bpm)-平均步頻183平均步幅0.8
  * - 3min(5:34, 149bpm)-平均步頻187平均步幅0.96 *break 1min
+ * - L1-1.00k(6:47, 118/128bpm) | L14-204m(6:08, 144/147bpm)
  */
-const LAP_SPLIT_REGEX = /([0-9]+(?:\.[0-9]+)?(?:min|k|km)?|[0-9]+)\s*\(\s*(\d+:\d+)\s*,\s*(?:Max\d+bpm,\s*Avg)?(\d+(?:\.\d+)?)\s*bpm\s*\)([^\|\n\"]*)/gi;
+const LAP_SPLIT_REGEX = /(?:L(\d+)\s*-\s*)?([0-9]+(?:\.[0-9]+)?(?:min|km|k|m)?)\s*\(\s*(\d+:\d+)\s*,\s*(?:Max(\d+)bpm,\s*Avg)?(\d+(?:\.\d+)?)(?:\/(\d+(?:\.\d+)?))?\s*bpm\s*\)([^\|\n\"]*)/gi;
 
 /**
  * 安全解析活動之毫秒時間戳記 (供高精度倒序排序)
@@ -77,16 +79,30 @@ export function parseLapSplits(rawSplitsText) {
   let index = 0;
 
   while ((match = regex.exec(rawSplitsText)) !== null) {
-    const rawPrefix = match[1].trim();
-    const paceStr = match[2];
-    const hrVal = parseFloat(match[3]);
+    const explicitLapNum = match[1] ? parseInt(match[1], 10) : null;
+    const rawPrefix = match[2].trim();
+    const paceStr = match[3];
+    const legacyMaxHr = match[4] ? parseFloat(match[4]) : null;
+    const hrVal = parseFloat(match[5]);
+    const slashMaxHr = match[6] ? parseFloat(match[6]) : null;
+    const hrMaxVal = slashMaxHr ?? legacyMaxHr;
     const paceSec = parsePace(paceStr);
-    const extraNote = match[4] ? match[4].trim() : '';
+    const extraNote = match[7] ? match[7].trim() : '';
 
-    const isTimeBased = /min/i.test(rawPrefix);
+    const isTimeBased = /min$/i.test(rawPrefix);
+    const isMeterBased = /(?:^|[0-9])m$/i.test(rawPrefix) && !isTimeBased && !/km$/i.test(rawPrefix);
     let label = rawPrefix;
-    if (!/min|k/i.test(label)) {
+    if (!/(?:min|km|k|m)$/i.test(label)) {
       label = `${label}k`;
+    }
+
+    // 解析單段距離 (km)，供累計時間與 Split PR 過濾使用
+    let distanceKm = null;
+    if (!isTimeBased) {
+      const numVal = parseFloat(rawPrefix);
+      if (!isNaN(numVal) && numVal > 0) {
+        distanceKm = isMeterBased ? Math.round((numVal / 1000) * 1000) / 1000 : numVal;
+      }
     }
 
     // 抽取額外步頻與休息間歇資訊
@@ -106,13 +122,15 @@ export function parseLapSplits(rawSplitsText) {
     }
 
     splits.push({
-      lap: index + 1,
+      lap: explicitLapNum || (index + 1),
       rawPrefix,
       label,
       isTimeBased,
+      distanceKm,
       pace: paceStr,
       paceSec,
       hr: isNaN(hrVal) ? 0 : Math.round(hrVal),
+      hrMax: hrMaxVal !== null && !isNaN(hrMaxVal) ? Math.round(hrMaxVal) : null,
       paceZone: classifyPaceZone(paceSec),
       cadence,
       stride,

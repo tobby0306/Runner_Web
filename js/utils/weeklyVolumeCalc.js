@@ -477,3 +477,293 @@ export function calculateMonthlyCumulativeComparison(activities = [], referenceD
     deltaSameDayKm
   };
 }
+
+/**
+ * 安全解析活動日期為本地 00:00:00 Date 物件（避免 YYYY-MM-DD 時區偏移）
+ * @param {string|Date|number} rawDate
+ * @returns {Date|null}
+ */
+function parseLocalDateOnly(rawDate) {
+  if (!rawDate) return null;
+  if (rawDate instanceof Date) {
+    if (isNaN(rawDate.getTime())) return null;
+    return new Date(rawDate.getFullYear(), rawDate.getMonth(), rawDate.getDate());
+  }
+  const str = String(rawDate).trim();
+  const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (ymdMatch) {
+    const y = parseInt(ymdMatch[1], 10);
+    const m = parseInt(ymdMatch[2], 10) - 1;
+    const d = parseInt(ymdMatch[3], 10);
+    return new Date(y, m, d);
+  }
+  const fallback = new Date(str);
+  if (isNaN(fallback.getTime())) return null;
+  return new Date(fallback.getFullYear(), fallback.getMonth(), fallback.getDate());
+}
+
+/**
+ * 將 Date 物件轉為 YYYY-MM-DD 字串鍵值
+ * @param {Date} d
+ * @returns {string}
+ */
+function toLocalDateKey(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * 建構 Strava 風格「週跑量日誌 (Weekly Training Log)」資料結構
+ * 由最新一週 (本週) 往前倒序至最早一筆活動所在週，並附帶：
+ * - 每日 7 欄活動彙整 (週一 ~ 週日)
+ * - 週總量與前週增減幅度 (WoW %)
+ * - 泡泡比例縮放基準值 (依面積比例 sqrt)
+ * - 右側年月快速跳轉索引 (Year / Month Timeline)
+ *
+ * @param {Array<object>} activities - 完整活動陣列
+ * @param {object} options
+ * @param {string} [options.metric='distance'] - 'distance' | 'duration' | 'load'
+ * @param {string} [options.workoutFilter='ALL'] - 'ALL' | 'EASY' | 'MARATHON' | 'THRESHOLD' | 'INTERVAL' | 'REPETITION' | 'RACE' | 'TEST'
+ * @param {Date} [options.referenceDate=new Date()]
+ * @returns {object}
+ */
+export function buildWeeklyTrainingLog(activities, options = {}) {
+  const {
+    metric = 'distance',
+    workoutFilter = 'ALL',
+    referenceDate = new Date()
+  } = options;
+
+  const today = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate()
+  );
+  const todayKey = toLocalDateKey(today);
+  const todayTime = today.getTime();
+
+  const allActivities = (activities || []).filter(a => {
+    const d = parseLocalDateOnly(a.activityDate || a.activityDateRaw);
+    return d !== null;
+  });
+
+  const filteredActivities = allActivities.filter(a => {
+    if (workoutFilter === 'ALL') return true;
+    const typeKey = (a.workoutType && a.workoutType.key) || 'GENERAL';
+    return typeKey === workoutFilter;
+  });
+
+  // 依日期分組
+  const dayMap = new Map();
+  let earliestDate = null;
+  let latestDate = today;
+
+  allActivities.forEach(a => {
+    const d = parseLocalDateOnly(a.activityDate || a.activityDateRaw);
+    if (!d) return;
+    if (!earliestDate || d < earliestDate) earliestDate = d;
+    if (d > latestDate) latestDate = d;
+  });
+
+  filteredActivities.forEach(a => {
+    const d = parseLocalDateOnly(a.activityDate || a.activityDateRaw);
+    if (!d) return;
+    const key = toLocalDateKey(d);
+    if (!dayMap.has(key)) dayMap.set(key, []);
+    dayMap.get(key).push(a);
+  });
+
+  if (!earliestDate) {
+    earliestDate = new Date(today);
+    earliestDate.setDate(earliestDate.getDate() - 28);
+  }
+
+  const latestMonday = getMondayOfWeek(latestDate);
+  const earliestMonday = getMondayOfWeek(earliestDate);
+
+  // 逐週從最新倒序建構到最早
+  const weeks = [];
+  const dailyMetricValues = [];
+  const cursor = new Date(latestMonday);
+
+  while (cursor >= earliestMonday) {
+    const monday = new Date(cursor);
+    const sunday = new Date(monday);
+    sunday.setDate(sunday.getDate() + 6);
+
+    // ISO 慣例：以該週星期四決定歸屬之年份與月份
+    const thursday = new Date(monday);
+    thursday.setDate(thursday.getDate() + 3);
+    const weekYear = thursday.getFullYear();
+    const weekMonth = thursday.getMonth() + 1;
+    const weekKey = toLocalDateKey(monday);
+
+    const days = [];
+    let totalDistanceKm = 0;
+    let totalDurationSec = 0;
+    let totalLoad = 0;
+    let runCount = 0;
+    let isCurrentWeek = false;
+
+    for (let i = 0; i < 7; i++) {
+      const dayDate = new Date(monday);
+      dayDate.setDate(dayDate.getDate() + i);
+      const dateKey = toLocalDateKey(dayDate);
+      const isToday = dateKey === todayKey;
+      const isFuture = dayDate.getTime() > todayTime;
+      if (isToday) isCurrentWeek = true;
+
+      const dayActs = (dayMap.get(dateKey) || []).slice().sort((a, b) => {
+        return (b.distanceKm || 0) - (a.distanceKm || 0);
+      });
+
+      let dayDist = 0;
+      let dayDur = 0;
+      let dayLoad = 0;
+
+      dayActs.forEach(act => {
+        const km = act.distanceKm || 0;
+        const dur = act.durationMovingSec || act.durationTotalSec || parseDuration(act.durationMoving || act.durationTotal);
+        const load = act.trainingLoad || 0;
+        dayDist += km;
+        dayDur += dur;
+        dayLoad += load;
+      });
+
+      dayDist = Math.round(dayDist * 100) / 100;
+      dayLoad = Math.round(dayLoad);
+
+      totalDistanceKm += dayDist;
+      totalDurationSec += dayDur;
+      totalLoad += dayLoad;
+      runCount += dayActs.length;
+
+      const metricVal = metric === 'duration'
+        ? dayDur / 60
+        : metric === 'load'
+          ? dayLoad
+          : dayDist;
+
+      if (dayActs.length > 0 && metricVal > 0) {
+        dailyMetricValues.push(metricVal);
+      }
+
+      const primaryAct = dayActs[0] || null;
+      const primaryTypeKey = primaryAct && primaryAct.workoutType ? primaryAct.workoutType.key : 'GENERAL';
+      const primaryConfig = WORKOUT_TYPE_CONFIG[primaryTypeKey] || WORKOUT_TYPE_CONFIG.GENERAL;
+
+      days.push({
+        dayIndex: i,
+        dateKey,
+        dateLabel: `${dayDate.getMonth() + 1}/${dayDate.getDate()}`,
+        isToday,
+        isFuture,
+        activities: dayActs,
+        primaryActivity: primaryAct,
+        primaryTypeKey,
+        primaryColor: primaryConfig.color,
+        totalDistanceKm: dayDist,
+        totalDurationSec: dayDur,
+        totalLoad: dayLoad,
+        metricValue: metricVal
+      });
+    }
+
+    totalDistanceKm = Math.round(totalDistanceKm * 100) / 100;
+    totalLoad = Math.round(totalLoad);
+
+    const startLabel = `${monday.getMonth() + 1}/${monday.getDate()}`;
+    const endLabel = `${sunday.getMonth() + 1}/${sunday.getDate()}`;
+
+    weeks.push({
+      weekKey,
+      weekYear,
+      weekMonth,
+      monthKey: `${weekYear}-${String(weekMonth).padStart(2, '0')}`,
+      rangeLabel: `${startLabel} 至 ${endLabel}`,
+      isCurrentWeek,
+      totalDistanceKm,
+      totalDurationSec,
+      totalLoad,
+      runCount,
+      days,
+      wowDeltaPct: null
+    });
+
+    cursor.setDate(cursor.getDate() - 7);
+  }
+
+  // 計算週增減幅度 (WoW %) - weeks[i] 與上一週 weeks[i + 1] 比較
+  const getWeekMetric = (w) => {
+    if (metric === 'duration') return w.totalDurationSec / 60;
+    if (metric === 'load') return w.totalLoad;
+    return w.totalDistanceKm;
+  };
+
+  for (let i = 0; i < weeks.length - 1; i++) {
+    const currVal = getWeekMetric(weeks[i]);
+    const prevVal = getWeekMetric(weeks[i + 1]);
+    if (prevVal > 0 && currVal > 0) {
+      weeks[i].wowDeltaPct = Math.round(((currVal - prevVal) / prevVal) * 100);
+    }
+  }
+
+  // 計算泡泡直徑縮放上限 (取 P95 避免單次超長賽事讓日常訓練泡泡過小)
+  let scaleMax = metric === 'duration' ? 120 : metric === 'load' ? 200 : 18;
+  if (dailyMetricValues.length > 0) {
+    const sorted = dailyMetricValues.slice().sort((a, b) => a - b);
+    const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+    scaleMax = Math.max(scaleMax * 0.6, p95);
+  }
+
+  // 建立右側「年份 > 月份」導覽樹
+  const yearMap = new Map();
+  weeks.forEach(w => {
+    if (!yearMap.has(w.weekYear)) {
+      yearMap.set(w.weekYear, new Map());
+    }
+    const mMap = yearMap.get(w.weekYear);
+    if (!mMap.has(w.weekMonth)) {
+      mMap.set(w.weekMonth, {
+        month: w.weekMonth,
+        monthKey: w.monthKey,
+        label: `${w.weekMonth}月`,
+        anchorWeekKey: w.weekKey
+      });
+    }
+  });
+
+  const timeline = Array.from(yearMap.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([year, mMap]) => ({
+      year,
+      months: Array.from(mMap.values()).sort((a, b) => b.month - a.month)
+    }));
+
+  // 摘要統計 (最近 4 週 / 年度)
+  const latestYear = timeline[0]?.year || today.getFullYear();
+  const ytdWeeks = weeks.filter(w => w.weekYear === latestYear);
+  const ytdDistance = Math.round(ytdWeeks.reduce((s, w) => s + w.totalDistanceKm, 0) * 10) / 10;
+  const activeWeeks = ytdWeeks.filter(w => w.totalDistanceKm > 0);
+  const avgWeeklyKm = activeWeeks.length > 0
+    ? Math.round((ytdDistance / activeWeeks.length) * 10) / 10
+    : 0;
+  const maxWeekKm = ytdWeeks.reduce((m, w) => Math.max(m, w.totalDistanceKm), 0);
+
+  return {
+    metric,
+    workoutFilter,
+    weeks,
+    scaleMax,
+    timeline,
+    summary: {
+      latestYear,
+      ytdDistance,
+      avgWeeklyKm,
+      maxWeekKm,
+      totalRuns: filteredActivities.length
+    }
+  };
+}

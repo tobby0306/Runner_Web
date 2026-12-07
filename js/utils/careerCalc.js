@@ -56,7 +56,12 @@ export function calculateLifetimeTotals(logs = []) {
  * @returns {{ timeSec: number, startLap: number, endLap: number }|null}
  */
 function findFastestSplitWindow(splits, targetKm) {
-  const valid = (splits || []).filter(s => !s.isTimeBased && s.paceSec >= 120 && s.paceSec <= 1200);
+  const valid = (splits || []).filter(s =>
+    !s.isTimeBased &&
+    (s.distanceKm === null || s.distanceKm === undefined || s.distanceKm >= 0.9) &&
+    s.paceSec >= 120 &&
+    s.paceSec <= 1200
+  );
   const wholeKm = Math.floor(targetKm);
   const fracKm = targetKm - wholeKm;
   const neededLaps = fracKm > 0.01 ? wholeKm + 1 : wholeKm;

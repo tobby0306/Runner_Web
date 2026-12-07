@@ -7,11 +7,11 @@
  */
 
 import { APP_CONFIG } from './config.js?v=2.2.3';
-import { sheetsService, DataSourceStatus } from './services/sheetsService.js?v=2.2.3';
+import { sheetsService, DataSourceStatus } from './services/sheetsService.js?v=2.2.7';
 import { storageService } from './services/storageService.js?v=2.2.3';
 import { weatherService, TAIWAN_CITIES } from './services/weatherService.js?v=2.2.3';
 import { formatDate, formatDuration, formatPace, parsePace, getActivityYear } from './utils/formatters.js';
-import { getActivityTimestamp, classifyWorkoutType } from './utils/activityParser.js';
+import { getActivityTimestamp, classifyWorkoutType } from './utils/activityParser.js?v=2.2.7';
 import { calcVDOT, extractVDOTMilestones, getVDOTPredictions } from './utils/vdotCalc.js';
 import { calcWeatherAdjustment } from './utils/weatherCalc.js';
 import {
@@ -39,8 +39,9 @@ import {
   aggregateWeeklyVolume,
   calculateWorkoutTypeBreakdown,
   calculateMonthlyCumulativeComparison,
+  buildWeeklyTrainingLog,
   WORKOUT_TYPE_CONFIG
-} from './utils/weeklyVolumeCalc.js?v=2.2.3';
+} from './utils/weeklyVolumeCalc.js?v=2.2.6';
 import {
   filterScheduleByScope,
   evaluateScheduleItem,
@@ -57,6 +58,10 @@ class AppController {
     this.logsCurrentPage = 1;
     this.logsPageSize = 15;
     this.weeklyRange = '12weeks'; // '8weeks' | '12weeks' | '2026' | 'all'
+    this.weeklyLogMetric = 'distance'; // 'distance' | 'duration' | 'load'
+    this.weeklyLogFilter = 'ALL'; // 'ALL' | 'EASY' | 'MARATHON' | 'THRESHOLD' | 'INTERVAL' | 'REPETITION' | 'RACE' | 'TEST'
+    this.weeklyLogExpandedYear = null;
+    this.weeklyLogObserver = null;
     this.scheduleScope = 'current_and_next'; // 'current_and_next' | 'current_month' | 'next_month' | 'all'
     this.dashWeeklyChartInstance = null;
     this.dashMonthlyCompChartInstance = null;
@@ -595,7 +600,7 @@ class AppController {
         const slowest = splits.reduce((max, s) => (s.paceSec > 0 && (!max || s.paceSec > max.paceSec)) ? s : max, splits[0]);
         const validHrs = splits.filter(s => s.hr > 0);
         const avgHr = validHrs.length > 0 ? Math.round(validHrs.reduce((sum, s) => sum + s.hr, 0) / validHrs.length) : (act.hrAvg || '-');
-        const maxHr = validHrs.length > 0 ? Math.max(...validHrs.map(s => s.hr)) : (act.hrMax || '-');
+        const maxHr = validHrs.length > 0 ? Math.max(...validHrs.map(s => s.hrMax || s.hr)) : (act.hrMax || '-');
 
         // 2. 跑者配速策略判定 (負分段 Negative Split / 正分段 Positive Split / 均速 Even Split)
         let strategyTitle = '均速巡航 🎯';
@@ -662,10 +667,10 @@ class AppController {
               </div>
               <div class="split-metrics">
                 <span class="split-hr" style="color: ${isHighHR ? 'var(--accent-danger)' : 'var(--accent-orange)'};">
-                  ${s.hr > 0 ? s.hr + ' bpm' : '-'}
+                  ${s.hr > 0 ? (s.hrMax ? `${s.hr} / ${s.hrMax} bpm` : `${s.hr} bpm`) : '-'}
                 </span>
                 <span style="font-size: 0.72rem; color: var(--text-muted);">
-                  ${isHighHR ? '🔥 ≥ LTHR 門檻' : '有氧區間'}
+                  ${isHighHR ? '🔥 ≥ LTHR 門檻' : (s.hrMax ? '均 / 最高心率' : '有氧區間')}
                 </span>
               </div>
             </div>
@@ -675,7 +680,10 @@ class AppController {
         // 4. 生成分段資料表格 (Table View)
         let tableCumSec = 0;
         const tableRowsHtml = splits.map((s, idx) => {
-          tableCumSec += (s.paceSec || 0);
+          const segSec = (!s.isTimeBased && s.distanceKm && s.distanceKm > 0)
+            ? Math.round((s.paceSec || 0) * s.distanceKm)
+            : (s.paceSec || 0);
+          tableCumSec += segSec;
           const isHighHR = s.hr >= this.runnerProfile.lthr;
           const pz = s.paceZone || { label: 'E 輕鬆配速', badgeClass: 'badge-easy' };
           
@@ -692,7 +700,7 @@ class AppController {
               <td><strong>第 ${s.lap} 組 (${s.label || s.lap + 'k'})</strong> ${breakBadge}</td>
               <td><code>${s.pace}/km</code></td>
               <td style="color:var(--text-muted);">${formatDuration(tableCumSec)}</td>
-              <td><span style="color:${isHighHR ? 'var(--accent-danger)' : 'var(--accent-orange)'}; font-weight:700;">${s.hr > 0 ? s.hr + ' bpm' : '-'}</span></td>
+              <td><span style="color:${isHighHR ? 'var(--accent-danger)' : 'var(--accent-orange)'}; font-weight:700;">${s.hr > 0 ? (s.hrMax ? `${s.hr} / ${s.hrMax} bpm` : `${s.hr} bpm`) : '-'}</span></td>
               <td><span class="badge ${pz.badgeClass}" style="font-size:0.7rem;">${pz.label}</span></td>
               <td style="color:${deltaText.startsWith('▲') ? 'var(--accent-lime)' : deltaText.startsWith('▼') ? 'var(--accent-orange)' : 'var(--text-muted)'}; font-weight:600;">${deltaText}</td>
             </tr>
@@ -1023,6 +1031,10 @@ class AppController {
    */
   switchView(viewName) {
     if (this.currentView === viewName) return;
+    if (this.weeklyLogObserver) {
+      this.weeklyLogObserver.disconnect();
+      this.weeklyLogObserver = null;
+    }
     this.currentView = viewName;
 
     this.dom.navButtons.forEach(btn => {
@@ -1045,6 +1057,7 @@ class AppController {
       'training-logs': '訓練日誌清單',
       'vdot-analysis': 'VDOT 跑力趨勢分析',
       'hr-zones': '心率區間對照與分析',
+      'weekly-log': '週跑量日誌',
       'schedule': '課表執行與進度追蹤',
       'career': '生涯榮譽與時光機',
       'fitness': '體適能與狀態 (Fitness & Freshness)'
@@ -1069,6 +1082,9 @@ class AppController {
         break;
       case 'hr-zones':
         this.renderZonesView();
+        break;
+      case 'weekly-log':
+        this.renderWeeklyLogView();
         break;
       case 'schedule':
         this.renderScheduleView();
@@ -2145,6 +2161,480 @@ class AppController {
         }
       }
     });
+  }
+
+  /**
+   * 渲染 Strava 風格「週跑量日誌 (Weekly Training Log)」
+   * 包含：Jack Daniels 強度著色泡泡、距離/時間/負荷切換、WoW 週增減、Hover 詳情、點擊分段彈窗、右側年月快速導覽
+   */
+  renderWeeklyLogView() {
+    if (this.weeklyLogObserver) {
+      this.weeklyLogObserver.disconnect();
+      this.weeklyLogObserver = null;
+    }
+
+    const logs = this.data.logs || [];
+    logs.forEach(l => {
+      l.workoutType = classifyWorkoutType(l.activityName);
+    });
+
+    const metric = this.weeklyLogMetric || 'distance';
+    const workoutFilter = this.weeklyLogFilter || 'ALL';
+    const data = buildWeeklyTrainingLog(logs, {
+      metric,
+      workoutFilter,
+      referenceDate: new Date()
+    });
+
+    const { weeks, scaleMax, timeline, summary } = data;
+
+    if (!this.weeklyLogExpandedYear && timeline.length > 0) {
+      this.weeklyLogExpandedYear = timeline[0].year;
+    }
+
+    const escapeHtml = (str) => String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    const formatDurationCompact = (sec) => {
+      if (!sec || sec <= 0) return '0m';
+      const totalMin = Math.round(sec / 60);
+      const h = Math.floor(totalMin / 60);
+      const m = totalMin % 60;
+      if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+      return `${m}m`;
+    };
+
+    const formatBubbleValue = (day) => {
+      if (metric === 'duration') {
+        return { main: formatDurationCompact(day.totalDurationSec), unit: '' };
+      }
+      if (metric === 'load') {
+        return { main: `${day.totalLoad}`, unit: 'Load' };
+      }
+      const distStr = day.totalDistanceKm >= 10
+        ? (Math.round(day.totalDistanceKm * 10) / 10).toString()
+        : (Math.round(day.totalDistanceKm * 10) / 10).toString();
+      return { main: distStr, unit: '公里' };
+    };
+
+    const formatWeekTotal = (w) => {
+      if (metric === 'duration') {
+        const totalMin = Math.round(w.totalDurationSec / 60);
+        const h = Math.floor(totalMin / 60);
+        const m = totalMin % 60;
+        return {
+          label: '總時間',
+          value: h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m} 分鐘`
+        };
+      }
+      if (metric === 'load') {
+        return {
+          label: '總負荷',
+          value: `${w.totalLoad} Load`
+        };
+      }
+      return {
+        label: '總距離',
+        value: `${w.totalDistanceKm.toFixed(2)} <span class="wlog-unit">公里</span>`
+      };
+    };
+
+    const hexToRgba = (hex, alpha) => {
+      const clean = (hex || '#10B981').replace('#', '');
+      const r = parseInt(clean.substring(0, 2), 16) || 16;
+      const g = parseInt(clean.substring(2, 4), 16) || 185;
+      const b = parseInt(clean.substring(4, 6), 16) || 129;
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    };
+
+    const legendTypes = ['EASY', 'MARATHON', 'THRESHOLD', 'INTERVAL', 'REPETITION', 'RACE', 'TEST'];
+    const legendHtml = legendTypes.map(key => {
+      const cfg = WORKOUT_TYPE_CONFIG[key];
+      const isActive = workoutFilter === key;
+      return `
+        <button type="button" class="wlog-legend-chip ${isActive ? 'active' : ''}" data-filter="${key}" title="點擊篩選：${cfg.label}">
+          <span class="wlog-legend-dot" style="background:${cfg.color}; box-shadow: 0 0 8px ${hexToRgba(cfg.color, 0.7)};"></span>
+          <span>${cfg.code} ${cfg.shortLabel === cfg.code ? '' : cfg.label.replace(/^[A-Za-z]+\s*/, '')}</span>
+        </button>
+      `;
+    }).join('');
+
+    const weekdayHeaders = [
+      { full: '星期一', short: '一' },
+      { full: '星期二', short: '二' },
+      { full: '星期三', short: '三' },
+      { full: '星期四', short: '四' },
+      { full: '星期五', short: '五' },
+      { full: '星期六', short: '六' },
+      { full: '星期日', short: '日' }
+    ];
+
+    // 建構每週列 HTML（包含跨年分隔標頭）
+    let prevYear = weeks.length > 0 ? weeks[0].weekYear : null;
+    const rowsHtml = weeks.map((w, idx) => {
+      let yearDividerHtml = '';
+      if (idx > 0 && w.weekYear !== prevYear) {
+        yearDividerHtml = `
+          <div class="wlog-year-divider" data-year="${w.weekYear}">
+            <span class="wlog-year-divider-badge">${w.weekYear}</span>
+            <span class="wlog-year-divider-line"></span>
+          </div>
+        `;
+      }
+      prevYear = w.weekYear;
+
+      const totalInfo = formatWeekTotal(w);
+
+      // WoW 週增減標籤
+      let wowHtml = '';
+      if (w.isCurrentWeek) {
+        if (w.wowDeltaPct !== null) {
+          const sign = w.wowDeltaPct > 0 ? '+' : '';
+          const cls = w.wowDeltaPct > 15 ? 'wow-warn' : w.wowDeltaPct >= 0 ? 'wow-up' : 'wow-down';
+          wowHtml = `<span class="wlog-wow-badge ${cls}" title="相較上週變化（本週進行中）">本週 ${sign}${w.wowDeltaPct}%</span>`;
+        } else {
+          wowHtml = `<span class="wlog-wow-badge wow-live">本週進行中</span>`;
+        }
+      } else if (w.wowDeltaPct !== null) {
+        const sign = w.wowDeltaPct > 0 ? '+' : '';
+        const cls = w.wowDeltaPct > 15 ? 'wow-warn' : w.wowDeltaPct >= 0 ? 'wow-up' : 'wow-down';
+        const warnIcon = w.wowDeltaPct > 15 ? '⚠ ' : '';
+        wowHtml = `<span class="wlog-wow-badge ${cls}" title="相較前一週變化${w.wowDeltaPct > 15 ? '（超過 15% 增量提醒）' : ''}">${warnIcon}${sign}${w.wowDeltaPct}% vs 上週</span>`;
+      } else if (w.runCount > 0) {
+        wowHtml = `<span class="wlog-wow-badge wow-neutral">${w.runCount} 次訓練</span>`;
+      }
+
+      const cellsHtml = w.days.map(day => {
+        if (day.activities.length === 0) {
+          if (day.isToday) {
+            return `
+              <div class="wlog-day-cell is-today">
+                <span class="wlog-today-label">今天</span>
+                <span class="wlog-today-arrow" aria-hidden="true">▲</span>
+              </div>
+            `;
+          }
+          if (day.isFuture) {
+            return `<div class="wlog-day-cell is-future"></div>`;
+          }
+          return `
+            <div class="wlog-day-cell is-rest">
+              <span class="wlog-rest-text">休息</span>
+            </div>
+          `;
+        }
+
+        const primary = day.primaryActivity;
+        const ratio = scaleMax > 0 ? Math.min(1, Math.max(0, day.metricValue / scaleMax)) : 0.4;
+        // 面積與數值成正比 (sqrt scaling)，直徑範圍 48px ~ 86px
+        const diameter = Math.round(48 + 38 * Math.sqrt(ratio));
+        const bubbleVal = formatBubbleValue(day);
+        const color = day.primaryColor || '#10B981';
+        const multiCount = day.activities.length;
+        const typeCfg = WORKOUT_TYPE_CONFIG[day.primaryTypeKey] || WORKOUT_TYPE_CONFIG.GENERAL;
+
+        const tooltipLines = day.activities.map(act => {
+          const paceText = act.paceAvg && act.paceAvg !== '-:--' ? `${act.paceAvg}/km` : '--';
+          const hrText = act.hrAvg ? `${Math.round(act.hrAvg)} bpm` : '--';
+          const durText = formatDurationCompact(act.durationMovingSec || act.durationTotalSec);
+          const loadText = act.trainingLoad ? ` · Load ${Math.round(act.trainingLoad)}` : '';
+          return `
+            <div class="wlog-tip-item">
+              <div class="wlog-tip-title">${escapeHtml(act.activityName || '跑步訓練')}</div>
+              <div class="wlog-tip-stats">${act.distanceKm.toFixed(2)} km · ${durText} · ${paceText} · ♥ ${hrText}${loadText}</div>
+            </div>
+          `;
+        }).join('');
+
+        return `
+          <div class="wlog-day-cell has-activity ${day.isToday ? 'is-today' : ''}">
+            ${day.isToday ? '<span class="wlog-today-pill">今天</span>' : ''}
+            <button
+              type="button"
+              class="wlog-bubble-btn"
+              data-activity-id="${escapeHtml(primary.activityId)}"
+              style="
+                --bubble-size: ${diameter}px;
+                --bubble-color: ${color};
+                --bubble-bg: ${hexToRgba(color, 0.24)};
+                --bubble-bg-hover: ${hexToRgba(color, 0.38)};
+                --bubble-glow: ${hexToRgba(color, 0.35)};
+              "
+              aria-label="${escapeHtml(primary.activityName)} ${day.totalDistanceKm} 公里"
+            >
+              <span class="wlog-bubble-main">${bubbleVal.main}</span>
+              ${bubbleVal.unit ? `<span class="wlog-bubble-unit">${bubbleVal.unit}</span>` : ''}
+              ${multiCount > 1 ? `<span class="wlog-bubble-multi" title="當日共 ${multiCount} 筆活動">×${multiCount}</span>` : ''}
+            </button>
+            <div class="wlog-activity-name" title="${escapeHtml(primary.activityName)}">${escapeHtml(primary.activityName || typeCfg.label)}</div>
+            <div class="wlog-tooltip" role="tooltip">
+              <div class="wlog-tip-head">
+                <span class="wlog-tip-date">${day.dateKey}</span>
+                <span class="wlog-tip-type" style="color:${color}">${typeCfg.label}</span>
+              </div>
+              ${tooltipLines}
+              <div class="wlog-tip-hint">點擊泡泡檢視每公里分段 →</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      return `
+        ${yearDividerHtml}
+        <div class="wlog-week-row ${w.isCurrentWeek ? 'is-current-week' : ''}" id="week-${w.weekKey}" data-week-key="${w.weekKey}" data-month="${w.monthKey}" data-year="${w.weekYear}">
+          <div class="wlog-week-summary">
+            <div class="wlog-week-range">${w.rangeLabel}</div>
+            <div class="wlog-week-metric-label">${totalInfo.label}</div>
+            <div class="wlog-week-total">${totalInfo.value}</div>
+            <div class="wlog-week-meta">${wowHtml}</div>
+          </div>
+          <div class="wlog-days-grid">
+            ${cellsHtml}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    // 右側年月快速跳轉列 HTML
+    const activeMonthKey = weeks[0]?.monthKey || '';
+    const timelineHtml = timeline.map(yGroup => {
+      const isExpanded = yGroup.year === this.weeklyLogExpandedYear;
+      const firstAnchor = yGroup.months[0]?.anchorWeekKey || '';
+      const monthsHtml = yGroup.months.map(m => `
+        <button
+          type="button"
+          class="wlog-rail-month ${m.monthKey === activeMonthKey ? 'active' : ''}"
+          data-anchor="${m.anchorWeekKey}"
+          data-month="${m.monthKey}"
+        >${m.label}</button>
+      `).join('');
+
+      return `
+        <div class="wlog-rail-year-group ${isExpanded ? 'expanded' : ''}" data-year="${yGroup.year}">
+          <button type="button" class="wlog-rail-year" data-year="${yGroup.year}" data-anchor="${firstAnchor}">${yGroup.year}</button>
+          <div class="wlog-rail-months">
+            ${monthsHtml}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    // 手機版快速跳轉選單選項
+    const mobileJumpOptions = timeline.map(yGroup => {
+      const opts = yGroup.months.map(m =>
+        `<option value="${m.anchorWeekKey}">${yGroup.year} 年 ${m.label}</option>`
+      ).join('');
+      return `<optgroup label="${yGroup.year}">${opts}</optgroup>`;
+    }).join('');
+
+    const html = `
+      <div class="wlog-page">
+        <!-- 頂部控制列：篩選器 + 指標切換 + 強度圖例 -->
+        <section class="wlog-toolbar card">
+          <div class="wlog-toolbar-top">
+            <div class="wlog-controls">
+              <div class="wlog-select-wrap">
+                <label class="wlog-select-label" for="wlogFilterSelect">訓練強度</label>
+                <select id="wlogFilterSelect" class="form-control wlog-select">
+                  <option value="ALL" ${workoutFilter === 'ALL' ? 'selected' : ''}>全部強度 (${logs.length})</option>
+                  ${legendTypes.map(key => {
+                    const cfg = WORKOUT_TYPE_CONFIG[key];
+                    return `<option value="${key}" ${workoutFilter === key ? 'selected' : ''}>${cfg.label}</option>`;
+                  }).join('')}
+                </select>
+              </div>
+
+              <div class="wlog-select-wrap">
+                <label class="wlog-select-label" for="wlogMetricSelect">顯示指標</label>
+                <select id="wlogMetricSelect" class="form-control wlog-select">
+                  <option value="distance" ${metric === 'distance' ? 'selected' : ''}>距離 (公里)</option>
+                  <option value="duration" ${metric === 'duration' ? 'selected' : ''}>時間 (小時/分鐘)</option>
+                  <option value="load" ${metric === 'load' ? 'selected' : ''}>訓練負荷 (Load)</option>
+                </select>
+              </div>
+
+              <div class="wlog-select-wrap wlog-mobile-jump-wrap">
+                <label class="wlog-select-label" for="wlogMobileJumpSelect">跳至月份</label>
+                <select id="wlogMobileJumpSelect" class="form-control wlog-select">
+                  ${mobileJumpOptions}
+                </select>
+              </div>
+            </div>
+
+            <div class="wlog-summary-pills">
+              <div class="wlog-mini-stat">
+                <span class="wlog-mini-label">${summary.latestYear} 累積</span>
+                <strong class="wlog-mini-val">${summary.ytdDistance} km</strong>
+              </div>
+              <div class="wlog-mini-stat">
+                <span class="wlog-mini-label">平均週量</span>
+                <strong class="wlog-mini-val">${summary.avgWeeklyKm} km</strong>
+              </div>
+              <div class="wlog-mini-stat">
+                <span class="wlog-mini-label">最高單週</span>
+                <strong class="wlog-mini-val">${summary.maxWeekKm} km</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="wlog-legend-row">
+            <button type="button" class="wlog-legend-chip ${workoutFilter === 'ALL' ? 'active' : ''}" data-filter="ALL">
+              <span class="wlog-legend-dot" style="background: linear-gradient(135deg, #10B981, #00F2FE, #FF6B4A);"></span>
+              <span>全部</span>
+            </button>
+            ${legendHtml}
+          </div>
+        </section>
+
+        <!-- 主內容區：左側週曆表格 + 右側年月快跳導覽列 -->
+        <div class="wlog-body-layout">
+          <section class="wlog-calendar-card card">
+            <div class="wlog-calendar-header">
+              <div class="wlog-header-year" id="wlogStickyYear">${summary.latestYear}</div>
+              <div class="wlog-header-days">
+                ${weekdayHeaders.map(d => `
+                  <div class="wlog-header-day">
+                    <span class="wlog-day-full">${d.full}</span>
+                    <span class="wlog-day-short">${d.short}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="wlog-weeks-list" id="wlogWeeksList">
+              ${weeks.length > 0 ? rowsHtml : `
+                <div class="wlog-empty-state">
+                  <div class="wlog-empty-icon">🏃</div>
+                  <div>目前篩選條件下尚無跑步紀錄</div>
+                </div>
+              `}
+            </div>
+          </section>
+
+          <aside class="wlog-timeline-rail" id="wlogTimelineRail" aria-label="年份與月份快速跳轉">
+            ${timelineHtml}
+          </aside>
+        </div>
+      </div>
+    `;
+
+    this.dom.pageContent.innerHTML = html;
+
+    // 綁定互動事件
+    const filterSelect = document.getElementById('wlogFilterSelect');
+    if (filterSelect) {
+      filterSelect.addEventListener('change', (e) => {
+        this.weeklyLogFilter = e.target.value;
+        this.renderWeeklyLogView();
+      });
+    }
+
+    const metricSelect = document.getElementById('wlogMetricSelect');
+    if (metricSelect) {
+      metricSelect.addEventListener('change', (e) => {
+        this.weeklyLogMetric = e.target.value;
+        this.renderWeeklyLogView();
+      });
+    }
+
+    // 強度圖例點擊快速篩選
+    document.querySelectorAll('.wlog-legend-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const targetFilter = btn.getAttribute('data-filter');
+        this.weeklyLogFilter = (this.weeklyLogFilter === targetFilter && targetFilter !== 'ALL') ? 'ALL' : targetFilter;
+        this.renderWeeklyLogView();
+      });
+    });
+
+    // 點擊泡泡開啟每公里分段彈窗
+    document.querySelectorAll('.wlog-bubble-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-activity-id');
+        if (id) this.openLapSplitsModal(id);
+      });
+    });
+
+    // 捲動跳轉輔助函數
+    const scrollToWeekAnchor = (weekKey) => {
+      if (!weekKey) return;
+      const targetEl = document.getElementById(`week-${weekKey}`);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+
+    // 右側年份點擊（展開並捲動）
+    document.querySelectorAll('.wlog-rail-year').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const yr = parseInt(btn.getAttribute('data-year'), 10);
+        const anchor = btn.getAttribute('data-anchor');
+        this.weeklyLogExpandedYear = yr;
+        document.querySelectorAll('.wlog-rail-year-group').forEach(grp => {
+          grp.classList.toggle('expanded', parseInt(grp.getAttribute('data-year'), 10) === yr);
+        });
+        scrollToWeekAnchor(anchor);
+      });
+    });
+
+    // 右側月份點擊（平滑捲動並高亮）
+    document.querySelectorAll('.wlog-rail-month').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const anchor = btn.getAttribute('data-anchor');
+        const monthKey = btn.getAttribute('data-month');
+        document.querySelectorAll('.wlog-rail-month').forEach(m => {
+          m.classList.toggle('active', m.getAttribute('data-month') === monthKey);
+        });
+        scrollToWeekAnchor(anchor);
+      });
+    });
+
+    // 手機版月份快速跳轉
+    const mobileJump = document.getElementById('wlogMobileJumpSelect');
+    if (mobileJump) {
+      mobileJump.addEventListener('change', (e) => {
+        scrollToWeekAnchor(e.target.value);
+      });
+    }
+
+    // Scroll-spy：隨著捲動自動更新右側高亮月份與上方年份標頭
+    const weekRows = document.querySelectorAll('.wlog-week-row');
+    const stickyYearEl = document.getElementById('wlogStickyYear');
+    if (weekRows.length > 0 && 'IntersectionObserver' in window) {
+      this.weeklyLogObserver = new IntersectionObserver((entries) => {
+        const visible = entries
+          .filter(e => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible.length === 0) return;
+
+        const topRow = visible[0].target;
+        const mKey = topRow.getAttribute('data-month');
+        const yr = parseInt(topRow.getAttribute('data-year'), 10);
+
+        if (stickyYearEl && yr) {
+          stickyYearEl.textContent = String(yr);
+        }
+        if (yr && yr !== this.weeklyLogExpandedYear) {
+          this.weeklyLogExpandedYear = yr;
+          document.querySelectorAll('.wlog-rail-year-group').forEach(grp => {
+            grp.classList.toggle('expanded', parseInt(grp.getAttribute('data-year'), 10) === yr);
+          });
+        }
+        if (mKey) {
+          document.querySelectorAll('.wlog-rail-month').forEach(m => {
+            m.classList.toggle('active', m.getAttribute('data-month') === mKey);
+          });
+        }
+      }, {
+        root: null,
+        rootMargin: '-12% 0px -72% 0px',
+        threshold: 0.05
+      });
+
+      weekRows.forEach(row => this.weeklyLogObserver.observe(row));
+    }
   }
 
   /**

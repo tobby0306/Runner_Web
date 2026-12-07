@@ -41,7 +41,7 @@ import {
   calculateMonthlyCumulativeComparison,
   buildWeeklyTrainingLog,
   WORKOUT_TYPE_CONFIG
-} from './utils/weeklyVolumeCalc.js?v=2.2.6';
+} from './utils/weeklyVolumeCalc.js?v=2.2.8';
 import {
   filterScheduleByScope,
   evaluateScheduleItem,
@@ -2359,9 +2359,9 @@ class AppController {
               style="
                 --bubble-size: ${diameter}px;
                 --bubble-color: ${color};
-                --bubble-bg: ${hexToRgba(color, 0.24)};
-                --bubble-bg-hover: ${hexToRgba(color, 0.38)};
-                --bubble-glow: ${hexToRgba(color, 0.35)};
+                --bubble-bg: ${hexToRgba(color, 0.34)};
+                --bubble-bg-hover: ${hexToRgba(color, 0.5)};
+                --bubble-glow: ${hexToRgba(color, 0.42)};
               "
               aria-label="${escapeHtml(primary.activityName)} ${day.totalDistanceKm} 公里"
             >

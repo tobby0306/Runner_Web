@@ -549,9 +549,16 @@ export function buildWeeklyTrainingLog(activities, options = {}) {
     return d !== null;
   });
 
+  const resolveTypeKey = (wt) => {
+    if (!wt) return 'GENERAL';
+    if (typeof wt === 'string') return WORKOUT_TYPE_CONFIG[wt] ? wt : 'GENERAL';
+    if (typeof wt === 'object' && wt.key) return WORKOUT_TYPE_CONFIG[wt.key] ? wt.key : 'GENERAL';
+    return 'GENERAL';
+  };
+
   const filteredActivities = allActivities.filter(a => {
     if (workoutFilter === 'ALL') return true;
-    const typeKey = (a.workoutType && a.workoutType.key) || 'GENERAL';
+    const typeKey = resolveTypeKey(a.workoutType);
     return typeKey === workoutFilter;
   });
 
@@ -651,7 +658,7 @@ export function buildWeeklyTrainingLog(activities, options = {}) {
       }
 
       const primaryAct = dayActs[0] || null;
-      const primaryTypeKey = primaryAct && primaryAct.workoutType ? primaryAct.workoutType.key : 'GENERAL';
+      const primaryTypeKey = primaryAct ? resolveTypeKey(primaryAct.workoutType) : 'GENERAL';
       const primaryConfig = WORKOUT_TYPE_CONFIG[primaryTypeKey] || WORKOUT_TYPE_CONFIG.GENERAL;
 
       days.push({
